@@ -22,6 +22,7 @@ import { i18nText } from "/module/i18nText.js";
     let params = null;
 
     let popupId = null;
+    let menusLocked = false;
     let releaseNotesPopupId = null;
 
     let messageDisplayTab = null;
@@ -98,16 +99,40 @@ import { i18nText } from "/module/i18nText.js";
 
     // Event handlers
 
-    const onMenuShown = async (info, tab) => {
-        if(!popupId && info.contexts.includes("message_list")) {
-            if(info.selectedMessages && info.selectedMessages.messages) {
-                const enabled = info.selectedMessages.messages.length == 1;
-
-                await menus.update("extractem_message", { enabled: enabled });
-                await menus.update("extractem_messageDirect", { enabled: enabled });
-                
-                menus.refresh();
+    const updateMenus = async (states) => {
+        // Submit all changes together, before a later onShown can interleave.
+        await Promise.all(Object.entries(states).map(async ([id, enabled]) => {
+            try {
+                await menus.update(id, { enabled });
             }
+            catch(error) {
+                console.error("Extract 'Em! menu update failed", id, error);
+            }
+        }));
+    };
+
+    const onMenuShown = async (info, tab) => {
+        if(menusLocked || popupId || !info.contexts.includes("message_list")) {
+            return;
+        }
+
+        const list = info.selectedMessages;
+        const count = Array.isArray(list?.messages) ? list.messages.length : 0;
+        const single = count == 1 && !list.id;
+        const hasTab = tab?.id != null;
+
+        await updateMenus({
+            extractem_message: single,
+            extractem_messageDirect: single,
+            extractem_selected: hasTab && count > 0,
+            extractem_listed: hasTab
+        });
+
+        try {
+            await menus.refresh();
+        }
+        catch(error) {
+            console.error("Extract 'Em! menu refresh failed", error);
         }
     };
 
@@ -115,7 +140,9 @@ import { i18nText } from "/module/i18nText.js";
         if(menuItems[info.menuItemId]) {
             let selectionContext = menuItems[info.menuItemId];
 
-            handleAction(info, tab, selectionContext);
+            handleAction(info, tab, selectionContext).catch(error => {
+                console.error("Extract 'Em! menu action failed", error);
+            });
         }
     };
 
@@ -144,7 +171,7 @@ import { i18nText } from "/module/i18nText.js";
         }
         else {
             messageDisplayAction.setBadgeText({ tabId: tab.id, text: attachmentCount.toString() });
-            if(!popupId) {
+            if(!popupId && !menusLocked) {
                 messageDisplayAction.enable();
             }
         }
@@ -259,17 +286,24 @@ import { i18nText } from "/module/i18nText.js";
     };
 
     const toggleMenuEnablement = async (enable) => {
-        if(enable && messageDisplayTab) {
-            const displayedMessages = await messageDisplay.getDisplayedMessages(messageDisplayTab.id);
+        menusLocked = !enable;
+        await updateMenus(Object.fromEntries(Object.keys(menuItems).map(id => [id, enable])));
 
-            configureDisplayAction(messageDisplayTab, displayedMessages);
+        // A closed display tab must never block restoration of the context menus.
+        try {
+            if(!menusLocked && messageDisplayTab) {
+                const tab = messageDisplayTab;
+                const displayedMessages = await messageDisplay.getDisplayedMessages(tab.id);
+                if(tab == messageDisplayTab && !menusLocked) {
+                    await configureDisplayAction(tab, displayedMessages);
+                }
+            }
+            else {
+                await messageDisplayAction.disable();
+            }
         }
-        else {
-            messageDisplayAction.disable();
-        }
-
-        for(let menuId in menuItems) {
-            menus.update(menuId, { enabled: enable });
+        catch(error) {
+            console.error("Extract 'Em! display action update failed", error);
         }
     };
 
@@ -312,7 +346,7 @@ import { i18nText } from "/module/i18nText.js";
     // Background extraction methods
 
     const handleAction = async (info, tab, selectionContext) => {
-        if (!popupId) {
+        if (!popupId && !menusLocked) {
             let accountId = null;
             const selectedFolders = [];
             let tabId = null;
@@ -389,6 +423,10 @@ import { i18nText } from "/module/i18nText.js";
 
                 await OptionsManager.tagging.initializeGlobalTag();
 
+                if(popupId || menusLocked) {
+                    return;
+                }
+
                 params = {
                     accountId: accountId,
                     tabId: tabId,
@@ -410,19 +448,26 @@ import { i18nText } from "/module/i18nText.js";
 
                 toggleMenuEnablement(false);
 
-                if(selectionContext == selectionContexts.messageReceiptFilter || (extensionOptions.extractImmediate && extensionOptions.useSilentMode && params.allowExtractImmediate)) {
-                    params.showZeroAttachmentsMessage = (selectionContext != selectionContexts.messageReceiptFilter);
+                try {
+                    if(selectionContext == selectionContexts.messageReceiptFilter || (extensionOptions.extractImmediate && extensionOptions.useSilentMode && params.allowExtractImmediate)) {
+                        params.showZeroAttachmentsMessage = (selectionContext != selectionContexts.messageReceiptFilter);
 
-                    extractSilently(extensionOptions);
+                        await extractSilently(extensionOptions);
+                    }
+                    else {
+                        popupId = (await browser.windows.create({
+                            type: "popup",
+                            url: "/ui/extractem.html",
+                            allowScriptsToClose: true
+                        })).id;
+
+                        console.log(`Extract 'Em! popupId: ${popupId}`);
+                    }
                 }
-                else {
-                    popupId = (await browser.windows.create({
-                        type: "popup",
-                        url: "/ui/extractem.html",
-                        allowScriptsToClose: true
-                    })).id;
-
-                    console.log(`Extract 'Em! popupId: ${popupId}`);
+                catch(error) {
+                    console.error("Extract 'Em! extraction start failed", error);
+                    params = null;
+                    toggleMenuEnablement(true);
                 }
             }
         }
@@ -501,7 +546,7 @@ import { i18nText } from "/module/i18nText.js";
             messageList: params.messageList
         };
     
-        attachmentManager.discoverAttachments(discoveryOptions);
+        await attachmentManager.discoverAttachments(discoveryOptions);
     };
 
     const assembleFolderPaths = (folder) => {

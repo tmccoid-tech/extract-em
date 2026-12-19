@@ -896,9 +896,10 @@ export class AttachmentManager {
             preserveFolderStructure,
             includeEmbeds,
             packageAttachments,
-            tagMessages
+            tagMessages,
+            purgeAfterSave
         } = extractOptions;
-
+ 
         this.#tagMessages = this.#tagMessagesEnabled && tagMessages;
 
         const storageProgressInfo = {
@@ -924,7 +925,9 @@ export class AttachmentManager {
             filesCreated: 0,
 
             packageAttachments: packageAttachments,
-            lastFileName: ""
+            lastFileName: "",
+
+            purgeAfterSave
         };
 
         this.#reportStorageProgress(storageProgressInfo);
@@ -1214,7 +1217,12 @@ export class AttachmentManager {
                 storageProgressInfo.status = "downloading";
                 this.#reportStorageProgress(storageProgressInfo);
 
-                const saveResult = await this.#saveZipFile(zipEm, storageProgressInfo);
+                let saveResult = await this.#saveZipFile(zipEm, storageProgressInfo);
+
+                // TODO: Handle properly; insufficient disk space one known culprit
+                if(!saveResult) {
+                    saveResult = { success: false , status: "error", errorMessage: i18nText.saveFailed };
+                }
 
                 const isFinal = (packagingTracker.currentPackageIndex == packagingTracker.extractionSubsets.length);
 
@@ -1235,6 +1243,7 @@ export class AttachmentManager {
                         saveResult.attachmentCount = packagingTracker.items.length;
                         saveResult.detachableCount = packagingTracker.detachableCount;
                         saveResult.downloadLocations = packagingTracker.downloadLocations;
+                        saveResult.purgeAfterSave = storageProgressInfo.purgeAfterSave;
 
                         this.#reportSaveResult(saveResult);
                     }
@@ -1264,7 +1273,8 @@ export class AttachmentManager {
                     message: i18nText.saveComplete,
                     attachmentCount: packagingTracker.items.length,
                     detachableCount: packagingTracker.detachableCount,
-                    downloadLocations: packagingTracker.downloadLocations                    
+                    downloadLocations: packagingTracker.downloadLocations,
+                    purgeAfterSave: storageProgressInfo.purgeAfterSave                    
                 });
             }
         }
@@ -1473,7 +1483,12 @@ export class AttachmentManager {
             storageProgressInfo.lastFileName = "...";
             this.#reportStorageProgress(storageProgressInfo);
             
-            const saveResult = await this.#saveZipFile(zipEm, storageProgressInfo, "embeds");
+            let saveResult = await this.#saveZipFile(zipEm, storageProgressInfo, "embeds");
+
+            // TODO: Handle properly; insufficient disk space one known culprit
+            if(!saveResult) {
+                saveResult = { success: false , status: "error", errorMessage: i18nText.saveFailed };
+            }
 
             if(saveResult.success) {
                 storageProgressInfo.filesCreated++;
@@ -1487,6 +1502,7 @@ export class AttachmentManager {
                 saveResult.attachmentCount = packagingTracker.items.length;
                 saveResult.detachableCount = packagingTracker.detachableCount;
                 saveResult.downloadLocations = packagingTracker.downloadLocations;
+                saveResult.purgeAfterSave = storageProgressInfo.purgeAfterSave;
             }
 
             saveResult.downloadLocations = packagingTracker.downloadLocations;
@@ -1504,7 +1520,8 @@ export class AttachmentManager {
                 message: i18nText.saveComplete,
                 attachmentCount: packagingTracker.items.length,
                 detachableCount: packagingTracker.detachableCount,
-                downloadLocations: packagingTracker.downloadLocations
+                downloadLocations: packagingTracker.downloadLocations,
+                purgeAfterSave: storageProgressInfo.purgeAfterSave
             });
         }
     }
@@ -1569,10 +1586,15 @@ export class AttachmentManager {
         }
     }
 
-    async deleteAttachments(includeInline) {
-        const packagedItems = this.#packagingTracker.items;
-        const duplicateItems = this.#duplicateFileTracker;
-        
+    purgeAttachmentsDirect (includeInline, sourceItems = this.attachmentList) {
+        this.purgeAttachments(true, includeInline, sourceItems.filter((item) => ! item.isEmbed));
+    }
+
+    purgeExtractedAttachments(includeInline) {
+        this.purgeAttachments(false, includeInline, this.#packagingTracker.items, this.#duplicateFileTracker);
+    }
+
+    async purgeAttachments(isPurgeMode, includeInline, sourceItems, duplicateItems = []) {
         const filter = (includeInline)
             ? (item) => !item.hasError
             : (item) => !(item.isInline || item.hasError)
@@ -1584,7 +1606,7 @@ export class AttachmentManager {
 
         let itemCount = 0;
 
-        for (let item of [...packagedItems.filter(filter), ...duplicateItems.filter(filter)]) {
+        for (let item of [...sourceItems.filter(filter), ...duplicateItems.filter(filter)]) {
             const { messageId } = item;           
             const message = messageList.get(messageId);
 
@@ -1603,9 +1625,11 @@ export class AttachmentManager {
 
         const info = {
             status: "started",
+            isPurgeMode: isPurgeMode,
             totalItems: itemCount,
             processedCount: 0,
             errorCount: 0,
+            cumulativeSize: 0,
             lastFileName: "..."
         };
 
@@ -1652,6 +1676,7 @@ export class AttachmentManager {
                 }
 
                 info.processedCount += partNames.length;
+                info.cumulativeSize += cumulativeSize;
             }
             catch(e) {
                 this.#detachmentErrorList.push({
@@ -1767,9 +1792,18 @@ export class AttachmentManager {
             }
         }
 
+        for(let timestampFormat of ["{hhmmss}", "{hh-mm-ss}", "{hhmm}", "{hh-mm}"]) {
+            if(result.indexOf(timestampFormat) > -1) {
+                result = result.replace(timestampFormat, this.#getFormattedTimestamp(message.date, timestampFormat));
+                break;
+            }
+        }
+
+/*
         if(result.indexOf("{timestamp}") > -1) {
             result = result.replace("{timestamp}", this.#getFormattedTimestamp(message.date));
         }
+*/            
 
         if(result.indexOf("{subject}") > -1) {
             result = result.replace("{subject}", message.subject.substring(0, this.#maxFilenameSubjectLength));
@@ -1848,10 +1882,29 @@ export class AttachmentManager {
         }
     }
 
-    #getFormattedTimestamp(date) {
+    #getFormattedTimestamp(date, formatString) {
+        const timeParts = {
+            hh: date.getHours().toString().padStart(2, "0"),
+            mm: date.getMinutes().toString().padStart(2, "0"),
+            ss: date.getSeconds().toString().padStart(2, "0")
+        };
+
+        switch(formatString) {
+            case "{hh-mm-ss}":
+                return `${timeParts.hh}-${timeParts.mm}-${timeParts.ss}`;
+            case "{hhmm}":
+                return `${timeParts.hh}${timeParts.mm}`;
+            case "{hh-mm}":
+                return `${timeParts.hh}-${timeParts.mm}`;
+            default:
+                return `${timeParts.hh}${timeParts.mm}${timeParts.ss}`;
+        }
+
+/*
         const formatTimeElement = (v) => v.toString().padStart(2, "0");
 
         return `${formatTimeElement(date.getHours())}${formatTimeElement(date.getMinutes())}${formatTimeElement(date.getSeconds())}`;
+*/
     }
 
     #processFileName(originalFilename, contentType) {
